@@ -17,6 +17,14 @@ use crate::error::{AppError, AppResult};
 pub(crate) struct BuiltBase {
     pub commit: String,
     pub artifacts: xpm_aur_build::BuildArtifacts,
+    pub pkgbuild_sha256: String,
+    pub srcinfo_sha256: String,
+    pub sources: Vec<String>,
+    pub sha256sums: Vec<String>,
+    pub sha512sums: Vec<String>,
+    pub artifact_hashes: std::collections::BTreeMap<String, String>,
+    pub pkgbuild_dir: PathBuf,
+    pub version: String,
 }
 
 impl BuiltBase {
@@ -200,6 +208,14 @@ mod tests {
     fn built(build: &AurBuild) -> BuiltBase {
         BuiltBase {
             commit: "cafebabe".into(),
+            pkgbuild_sha256: "pkgbuild-sha".into(),
+            srcinfo_sha256: "srcinfo-sha".into(),
+            sources: Vec::new(),
+            sha256sums: Vec::new(),
+            sha512sums: Vec::new(),
+            artifact_hashes: std::collections::BTreeMap::new(),
+            pkgbuild_dir: PathBuf::from("/cache/pkgbuilds"),
+            version: "1.0-1".into(),
             artifacts: BuildArtifacts {
                 base: build.base.clone(),
                 packages: build

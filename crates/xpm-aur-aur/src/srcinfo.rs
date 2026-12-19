@@ -16,6 +16,12 @@ use crate::error::{AurError, AurResult};
 pub struct SrcInfo {
     pub pkgbase: String,
     pub packages: BTreeMap<String, SrcPackage>,
+    /// PKGBUILD source URLs declared in `.SRCINFO`.
+    pub sources: Vec<String>,
+    /// `sha256sums` entries from `.SRCINFO`.
+    pub sha256sums: Vec<String>,
+    /// `sha512sums` entries from `.SRCINFO`.
+    pub sha512sums: Vec<String>,
 }
 
 /// One `pkgname` section.
@@ -68,6 +74,9 @@ pub fn parse_srcinfo_for_arch(text: &str, arch: &str) -> AurResult<SrcInfo> {
     let mut epoch = 0_u64;
     let mut pkgver: Option<String> = None;
     let mut pkgrel: Option<String> = None;
+    let mut sources: Vec<String> = Vec::new();
+    let mut sha256sums: Vec<String> = Vec::new();
+    let mut sha512sums: Vec<String> = Vec::new();
 
     for (line_number, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -115,6 +124,13 @@ pub fn parse_srcinfo_for_arch(text: &str, arch: &str) -> AurResult<SrcInfo> {
             "provides" => push_dep(&mut packages, current.as_deref(), &mut global, key, value)?,
             "conflicts" => push_dep(&mut packages, current.as_deref(), &mut global, key, value)?,
             "replaces" => push_dep(&mut packages, current.as_deref(), &mut global, key, value)?,
+            "source" => {
+                if !sources.iter().any(|item| item == value) {
+                    sources.push(value.to_string());
+                }
+            }
+            "sha256sums" => sha256sums.push(value.to_string()),
+            "sha512sums" => sha512sums.push(value.to_string()),
             _ => {}
         }
     }
@@ -149,7 +165,13 @@ pub fn parse_srcinfo_for_arch(text: &str, arch: &str) -> AurResult<SrcInfo> {
         merge_global(package, &global);
     }
 
-    Ok(SrcInfo { pkgbase, packages })
+    Ok(SrcInfo {
+        pkgbase,
+        packages,
+        sources,
+        sha256sums,
+        sha512sums,
+    })
 }
 
 const KNOWN_ARCHES: &[&str] = &[
@@ -293,6 +315,33 @@ pkgname = demo-docs
                 .iter()
                 .any(|d| d.name == "demo")
         );
+    }
+
+    #[test]
+    fn parses_sources_and_checksums() {
+        let text = r#"
+pkgbase = demo
+    pkgver = 1.0
+    pkgrel = 1
+    source = https://example.com/demo-1.0.tar.gz
+    source_x86_64 = https://example.com/demo-x86_64.bin
+    source_aarch64 = https://example.com/demo-aarch64.bin
+    sha256sums = aaaa
+    sha256sums_x86_64 = bbbb
+    sha512sums = cccc
+
+pkgname = demo
+"#;
+        let info = parse_srcinfo_for_arch(text, "x86_64").unwrap();
+        assert_eq!(
+            info.sources,
+            vec![
+                "https://example.com/demo-1.0.tar.gz".to_string(),
+                "https://example.com/demo-x86_64.bin".to_string()
+            ]
+        );
+        assert_eq!(info.sha256sums, vec!["aaaa", "bbbb"]);
+        assert_eq!(info.sha512sums, vec!["cccc"]);
     }
 
     #[test]

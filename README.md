@@ -27,7 +27,14 @@ package database, and AUR metadata lives in a small, explicit sidecar.
   reflink or overlayfs) and shares xpm's package cache and sync database.
 - xpm installs the resulting packages.
 - Installs, removes and upgrades through xpm.
-- Tracks `origin=aur`, AUR version and git commit in a sidecar state file.
+- Records `origin=aur` in xpm's native local database and tracks the AUR base,
+  version, git commit, PKGBUILD/.SRCINFO hashes, source pins/checksums,
+  built-artifact hashes and a reviewable PKGBUILD snapshot in the state
+  sidecar (`$XDG_STATE_HOME/xpm-aur/state.json`).
+- Kavrion-aware resolution: when the host opted into Kavrion, blocked Arch
+  kernel candidates are hidden and the configured kernel provider is preferred
+  for `linux` dependencies; `xpm-aur kavrion [--json]` reports the active
+  profile/provider. Transactions always go through xpm's native DB.
 - `--devel` rebuilds VCS packages when HEAD changes.
 - `adopt` imports AUR packages installed by yay or another helper.
 - `getpkgbuild` clones/updates AUR PKGBUILDs for inspection.
@@ -117,8 +124,13 @@ xpm-aur -Sc
    bases build concurrently (default: up to 2, or `--jobs`); dependency levels
    still build only after their prerequisites. Each finished base is installed
    with `xpm install` serially, so package transactions never overlap.
-5. `xpm-aur` records the AUR base, commit, version and split outputs in
-   `$XDG_STATE_HOME/xpm-aur/state.json`.
+5. `xpm-aur` records the AUR base, commit, version, split outputs, source
+   pins/hashes, built artifact hashes and curated PKGBUILD snapshot in
+   `$XDG_STATE_HOME/xpm-aur/state.json`; xpm's local DB receives `origin=aur`.
+6. `xpm-aur kavrion` reports the detected Kavrion profile, provider and blocked
+   kernels when the host opted in. Resolution filters blocked Arch kernels and
+   prefers the Kavrion provider for `linux` dependencies before handing every
+   transaction to xpm.
 
 Build and package caches live in `$XDG_CACHE_HOME/xpm-aur/`:
 
@@ -126,6 +138,7 @@ Build and package caches live in `$XDG_CACHE_HOME/xpm-aur/`:
 build/       AUR git checkouts and makepkg work trees
 packages/    built .pkg.tar.zst files
 sources/     makepkg source cache
+pkgbuilds/   reviewed PKGBUILD/.SRCINFO snapshots + provenance.json
 ```
 
 `xpm-aur clean --all` also removes the shared chroot base at
@@ -148,16 +161,20 @@ git_url = "https://aur.archlinux.org"
 
 [commands]
 xpm = "xpm"
-sudo = "sudo"          # empty disables sudo
+sudo = "sudo"          # empty disables sudo for transactions
 
 [build]
 run_checks = true
-chroot = true
+chroot = true          # makepkg in a clean chroot via `xpm build --chroot`
+chroot_refresh = false # force refreshing the shared base-devel template
+chroot_ttl = 7         # days before the template is refreshed (0 = always)
+chroot_nodeps = true   # xpm installs deps inside the chroot; makepkg --nodeps
 extra_args = []
 jobs = 2               # parallel AUR bases; 0 = auto
 
 [database]
 compat_pacman = false  # also read pacman's local/sync DBs (explicit)
+root = "/"             # host root for xpm DB and Kavrion policy (also --root)
 
 [paths]
 build = "~/.cache/xpm-aur/build"
@@ -179,8 +196,13 @@ Command-line flags override the file; `XPM_AUR_CONFIG`, `XPM_AUR_STATE` and
 - `xpm-aur` never runs `makepkg` directly and never calls `pacman` to install.
   The only root build path is the X installer, which deliberately uses a clean
   chroot.
-- `xpm-aur` does not sign or publish built packages. A local signed binary
-  repository is planned.
+- `xpm-aur` does not sign or publish built packages. Use the `xpkg`/`xpm`
+  signed repository workflow to publish built artifacts.
+- Normal users need root or a configured `sudo` command for xpm transactions;
+  xpm-aur also takes a per-user operation lock next to the state file and
+  serializes installations on the state lock. xpm's transaction lock uses
+  `flock(2)` with a readable lock file, so root-owned locks do not cause
+  `Permission denied` for xpm-aur.
 - Do not run `xpm-aur` and yay/pacman concurrently when pacman compatibility is
   enabled. In the native flow xpm-aur reads/writes xpm's DB only; explicit
   compatibility mode can take pacman's `db.lck` while mirroring.

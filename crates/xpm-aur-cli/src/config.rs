@@ -22,6 +22,8 @@ pub struct FileConfig {
 pub struct DatabaseSettings {
     /// Also read pacman's local/sync DBs (default: xpm only).
     pub compat_pacman: bool,
+    /// Host root used for xpm's database and policy files.
+    pub root: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -36,6 +38,12 @@ pub struct AurConfig {
 pub struct BuildSettings {
     pub run_checks: bool,
     pub chroot: bool,
+    /// Force refreshing the shared chroot template before building.
+    pub chroot_refresh: bool,
+    /// Maximum age of the shared template in days (`0` refreshes every build).
+    pub chroot_ttl: u64,
+    /// Pass `--nodeps` to makepkg; xpm installs the declared dependencies.
+    pub chroot_nodeps: bool,
     pub extra_args: Vec<String>,
     /// Maximum number of AUR package bases built concurrently. `0` or `None`
     /// selects the automatic default.
@@ -47,6 +55,9 @@ impl Default for BuildSettings {
         Self {
             run_checks: true,
             chroot: true,
+            chroot_refresh: false,
+            chroot_ttl: 7,
+            chroot_nodeps: true,
             extra_args: Vec::new(),
             jobs: None,
         }
@@ -89,9 +100,13 @@ pub struct Config {
     pub sudo: Option<String>,
     pub run_checks: bool,
     pub chroot: bool,
+    pub chroot_refresh: bool,
+    pub chroot_ttl: u64,
+    pub chroot_nodeps: bool,
     pub extra_args: Vec<String>,
     pub jobs: Option<usize>,
     pub compat_pacman_db: bool,
+    pub root: Option<PathBuf>,
     pub paths: PathSettings,
     pub state: Option<PathBuf>,
 }
@@ -105,9 +120,13 @@ impl Default for Config {
             sudo: Some("sudo".into()),
             run_checks: true,
             chroot: true,
+            chroot_refresh: false,
+            chroot_ttl: 7,
+            chroot_nodeps: true,
             extra_args: Vec::new(),
             jobs: None,
             compat_pacman_db: false,
+            root: None,
             paths: PathSettings::default(),
             state: None,
         }
@@ -141,9 +160,13 @@ impl Config {
             sudo: (!file.commands.sudo.is_empty()).then_some(file.commands.sudo),
             run_checks: file.build.run_checks,
             chroot: file.build.chroot,
+            chroot_refresh: file.build.chroot_refresh,
+            chroot_ttl: file.build.chroot_ttl,
+            chroot_nodeps: file.build.chroot_nodeps,
             extra_args: file.build.extra_args,
             jobs: file.build.jobs,
             compat_pacman_db: file.database.compat_pacman,
+            root: file.database.root.as_deref().map(expand_path),
             paths: file.paths.clone(),
             state: file.paths.state.as_deref().map(expand_path),
         })
@@ -174,9 +197,20 @@ mod tests {
     fn pacman_compat_is_opt_in() {
         let empty: FileConfig = toml::from_str("").expect("empty config");
         assert!(!empty.database.compat_pacman);
+        assert!(empty.build.chroot);
+        assert!(empty.build.chroot_nodeps);
+        assert_eq!(empty.build.chroot_ttl, 7);
+        assert!(!empty.build.chroot_refresh);
 
-        let compat: FileConfig =
-            toml::from_str("[database]\ncompat_pacman = true\n").expect("compat config");
+        let compat: FileConfig = toml::from_str(
+            "[database]\ncompat_pacman = true\nroot = \"/mnt/target\"\n\
+             [build]\nchroot_refresh = true\nchroot_ttl = 0\nchroot_nodeps = false\n",
+        )
+        .expect("compat config");
         assert!(compat.database.compat_pacman);
+        assert_eq!(compat.database.root.as_deref(), Some("/mnt/target"));
+        assert!(compat.build.chroot_refresh);
+        assert_eq!(compat.build.chroot_ttl, 0);
+        assert!(!compat.build.chroot_nodeps);
     }
 }

@@ -42,7 +42,7 @@ impl App {
         self.ensure_sync_database()?;
         let official = self.catalog.official_names()?;
         let mut installed = self.catalog.installed()?;
-        installed.retain(|candidate| !official.contains(&candidate.meta.name));
+        installed.retain(|candidate| is_foreign(candidate, &official));
         installed.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
         Ok(installed)
     }
@@ -199,7 +199,7 @@ impl App {
             .collect();
         let foreign: Vec<_> = installed
             .iter()
-            .filter(|candidate| !official.contains(&candidate.meta.name))
+            .filter(|candidate| is_foreign(candidate, &official))
             .cloned()
             .collect();
         if foreign.is_empty() {
@@ -260,10 +260,12 @@ impl App {
         chroot_base: &Path,
     ) -> AppResult<usize> {
         let mut removed = 0;
+        let pkgbuild_root = self.paths.cache_root.join("pkgbuilds");
         for path in [
             &self.paths.build_root,
             &self.paths.package_root,
             &self.paths.sources_root,
+            &pkgbuild_root,
         ] {
             if all {
                 if path.exists() {
@@ -303,6 +305,10 @@ impl App {
         })?;
         Ok(())
     }
+}
+
+fn is_foreign(candidate: &Candidate, official: &HashSet<String>) -> bool {
+    candidate.origin.as_deref() == Some("aur") || !official.contains(&candidate.meta.name)
 }
 
 fn version_is_newer(candidate: &str, current: &str) -> bool {

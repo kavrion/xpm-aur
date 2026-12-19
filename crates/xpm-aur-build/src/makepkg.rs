@@ -49,6 +49,10 @@ pub struct BuildConfig {
     pub sudo: Option<String>,
     /// Pass --nodeps to makepkg; dependencies are installed with xpm first.
     pub nodeps: bool,
+    /// Force refreshing the shared chroot template before building.
+    pub chroot_refresh: bool,
+    /// Maximum age of the shared template in days (0 refreshes every build).
+    pub chroot_ttl_days: u64,
     pub extra_args: Vec<String>,
 }
 
@@ -64,6 +68,8 @@ impl BuildConfig {
             chroot_dir: None,
             sudo: None,
             nodeps: false,
+            chroot_refresh: false,
+            chroot_ttl_days: 7,
             extra_args: Vec::new(),
         }
     }
@@ -147,6 +153,14 @@ impl XpmBuilder {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("/var/lib/archbuild/xpm-aur"));
             spec = spec.arg("--chroot-dir").arg(root);
+            if self.config.chroot_refresh {
+                spec = spec.arg("--chroot-refresh");
+            }
+            if self.config.chroot_ttl_days != 7 {
+                spec = spec
+                    .arg("--chroot-ttl")
+                    .arg(self.config.chroot_ttl_days.to_string());
+            }
             for package in chroot_install {
                 spec = spec.arg("--chroot-install").arg(package);
             }
@@ -299,6 +313,41 @@ mod tests {
         );
         assert!(args.contains(&"gtk3".to_string()));
         assert!(args.contains(&"nss".to_string()));
+        let _ = std::fs::remove_dir_all(pkgdest);
+    }
+
+    #[test]
+    fn passes_chroot_refresh_and_ttl() {
+        let runner = Arc::new(FakeXpm::default());
+        let pkgdest = std::env::temp_dir().join(format!(
+            "xpm-aur-build-refresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut config = BuildConfig::new(&pkgdest);
+        config.chroot = true;
+        config.chroot_refresh = true;
+        config.chroot_ttl_days = 0;
+        let builder = XpmBuilder::new(runner.clone(), config);
+        builder
+            .build(&std::env::temp_dir().join("checkout"), "demo", &[], &[])
+            .unwrap();
+        let calls = runner.calls.lock().unwrap();
+        let args: Vec<String> = calls[0]
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--chroot-refresh".to_string()));
+        assert_eq!(
+            args.iter()
+                .position(|arg| arg == "--chroot-ttl")
+                .map(|index| args[index + 1].as_str()),
+            Some("0")
+        );
         let _ = std::fs::remove_dir_all(pkgdest);
     }
 }

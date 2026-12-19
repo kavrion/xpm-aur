@@ -78,9 +78,12 @@ pub fn rewrite_args(args: Vec<OsString>) -> Vec<OsString> {
         match text {
             "--noconfirm" | "--no-confirm" => output.push("--noconfirm".into()),
             "--needed" | "--asdeps" | "--devel" | "--aur" | "--repo" | "--rebuild" | "--print"
-            | "--remove-conflicts" => output.push(arg.clone()),
+            | "--remove-conflicts" | "--nocheck" | "--no-chroot" | "--compat-pacman-db" => {
+                output.push(arg.clone())
+            }
             "--noprogressbar" => {}
-            "--config" | "--build-dir" | "--cache-dir" | "--state" => {
+            "--config" | "--build-dir" | "--cache-dir" | "--state" | "--chroot-dir" | "--root"
+            | "--jobs" => {
                 output.push(arg.clone());
                 if let Some(value) = args.get(index + 1) {
                     output.push(value.clone());
@@ -279,6 +282,23 @@ mod tests {
             rewrite(&["yay", "-Gp", "foo"]),
             vec!["yay", "getpkgbuild", "--print", "foo"]
         );
+    }
+
+    #[test]
+    fn maps_aur_flag_on_install_and_upgrade_forms() {
+        assert_eq!(
+            rewrite(&["xpm-aur", "-S", "--aur", "yay"]),
+            vec!["xpm-aur", "install", "--aur", "yay"]
+        );
+        assert_eq!(
+            rewrite(&["xpm-aur", "-Syu", "--aur", "--noconfirm"]),
+            vec!["xpm-aur", "upgrade", "--aur", "--noconfirm"]
+        );
+        assert_eq!(
+            rewrite(&["xpm-aur", "-Rns", "foo"]),
+            vec!["xpm-aur", "remove", "--nosave", "--recursive", "foo"]
+        );
+        assert_eq!(rewrite(&["xpm-aur", "-Sc"]), vec!["xpm-aur", "clean"]);
     }
 
     #[test]

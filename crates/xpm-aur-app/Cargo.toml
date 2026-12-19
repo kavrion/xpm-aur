@@ -16,3 +16,8 @@ xpm-progress.workspace = true
 dirs = "6"
 thiserror.workspace = true
 tracing.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

@@ -33,6 +33,9 @@ pub enum AppError {
     #[error("AUR package base {base} produced no package matching the plan")]
     MissingArtifact { base: String },
 
+    #[error("invalid PKGBUILD for {base}: {reason}")]
+    InvalidPkgbuild { base: String, reason: String },
+
     #[error("no AUR updates available")]
     NoUpdates,
 

@@ -405,7 +405,11 @@ fn installed_from_xpm(local: &Path) -> Result<Vec<Candidate>, DbError> {
         })?;
         let depends = read_dependency_file(&package_dir.join("depends"))?;
         let provides = read_dependency_file(&package_dir.join("provides"))?;
-        let _origin = read_optional_line(&package_dir.join("origin"))?;
+        let opt_depends = read_optional_dependency_file(&package_dir.join("optdepends"))?;
+        let conflicts = read_dependency_file(&package_dir.join("conflicts"))?;
+        let replaces = read_dependency_file(&package_dir.join("replaces"))?;
+        let origin =
+            read_optional_line(&package_dir.join("origin"))?.filter(|origin| !origin.is_empty());
         let reason = match read_optional_line(&package_dir.join("reason"))?.as_deref() {
             Some(reason) if reason.eq_ignore_ascii_case("dep") => InstallReason::Dependency,
             _ => InstallReason::Explicit,
@@ -419,13 +423,14 @@ fn installed_from_xpm(local: &Path) -> Result<Vec<Candidate>, DbError> {
             depends,
             make_depends: Vec::new(),
             check_depends: Vec::new(),
-            opt_depends: Vec::new(),
+            opt_depends,
             provides,
-            conflicts: Vec::new(),
-            replaces: Vec::new(),
+            conflicts,
+            replaces,
         };
         let mut candidate = Candidate::new(meta, CandidateSource::Installed);
         candidate.reason = Some(reason);
+        candidate.origin = origin;
         packages.push(candidate);
     }
 
@@ -460,6 +465,30 @@ fn read_dependency_file(path: &Path) -> Result<Vec<Dependency>, DbError> {
         .filter(|line| !line.is_empty())
         .map(|line| {
             Dependency::parse(line).map_err(|err| DbError::Parse {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn read_optional_dependency_file(path: &Path) -> Result<Vec<Dependency>, DbError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(DbError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let spec = line.split_once(": ").map_or(line, |(spec, _)| spec);
+            Dependency::parse(spec).map_err(|err| DbError::Parse {
                 path: path.display().to_string(),
                 message: err.to_string(),
             })
@@ -1222,6 +1251,32 @@ mod tests {
         let parsed = parse_desc_text(text, Path::new("desc")).unwrap();
         assert_eq!(parsed["NAME"], vec!["foo"]);
         assert_eq!(parsed["VERSION"], vec!["1.0-1"]);
+    }
+
+    #[test]
+    fn reads_extended_xpm_metadata_and_origin() {
+        let root = temp_root();
+        write_xpm_entry(
+            &root.join("var/lib/xpm"),
+            "aur-pkg",
+            &[
+                ("version", "1.2-1\n"),
+                ("depends", "glibc\n"),
+                ("provides", "virtual=1\n"),
+                ("optdepends", "bash: completion\n"),
+                ("conflicts", "old-pkg\n"),
+                ("replaces", "legacy-pkg\n"),
+                ("origin", "aur\n"),
+            ],
+        );
+        let db = PacmanDatabase::new(&root);
+        let installed = db.installed().unwrap();
+        let candidate = &installed[0];
+        assert_eq!(candidate.origin.as_deref(), Some("aur"));
+        assert_eq!(candidate.meta.conflicts[0].name, "old-pkg");
+        assert_eq!(candidate.meta.replaces[0].name, "legacy-pkg");
+        assert_eq!(candidate.meta.opt_depends[0].name, "bash");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

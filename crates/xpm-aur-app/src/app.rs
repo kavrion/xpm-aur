@@ -82,6 +82,11 @@ impl App {
     pub fn state(&self) -> &StateStore {
         &self.state
     }
+
+    /// Active Kavrion integration, when the host opted in.
+    pub fn kavrion(&self) -> Option<&xpm_aur_system::KavrionIntegration> {
+        self.catalog.kavrion()
+    }
 }
 
 /// Dependencies are passed explicitly by the CLI. This exists so tests and

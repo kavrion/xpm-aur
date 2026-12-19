@@ -5,7 +5,7 @@
 //! `xpm`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -28,6 +28,7 @@ pub struct XpmClient {
     program: String,
     sudo: Option<String>,
     no_confirm: bool,
+    root: Option<PathBuf>,
 }
 
 impl XpmClient {
@@ -42,6 +43,7 @@ impl XpmClient {
             program: program.into(),
             sudo,
             no_confirm,
+            root: None,
         }
     }
 
@@ -65,7 +67,23 @@ impl XpmClient {
             program: self.program.clone(),
             sudo: self.sudo.clone(),
             no_confirm,
+            root: self.root.clone(),
         }
+    }
+
+    /// Operate on an alternative xpm root (`--root`).
+    pub fn with_root(mut self, root: Option<PathBuf>) -> Self {
+        self.root = root.filter(|path| path != Path::new("/"));
+        self
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// Configured sudo program, if privilege escalation is available.
+    pub fn has_sudo(&self) -> bool {
+        self.sudo.as_deref().is_some_and(|sudo| !sudo.is_empty())
     }
 
     /// Best-effort sudo credential pre-warm before parallel builds.
@@ -87,12 +105,12 @@ impl XpmClient {
     }
 
     pub fn sync(&self) -> Result<(), XpmError> {
-        self.run(["sync"], &[], &[])?;
+        self.run(["sync"], &[], &[], None)?;
         Ok(())
     }
 
     pub fn upgrade(&self) -> Result<(), XpmError> {
-        self.run(["upgrade"], &[], &[])?;
+        self.run(["upgrade"], &[], &[], None)?;
         Ok(())
     }
 
@@ -112,11 +130,21 @@ impl XpmClient {
         if needed {
             options.push("--needed");
         }
-        self.run(["install"], &options, names)?;
+        self.run(["install"], &options, names, None)?;
         Ok(())
     }
 
     pub fn install_files(&self, paths: &[PathBuf], asdeps: bool) -> Result<(), XpmError> {
+        self.install_files_with_origin(paths, asdeps, None)
+    }
+
+    /// Install local package files and record `origin` in xpm's local DB.
+    pub fn install_files_with_origin(
+        &self,
+        paths: &[PathBuf],
+        asdeps: bool,
+        origin: Option<&str>,
+    ) -> Result<(), XpmError> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -128,7 +156,7 @@ impl XpmClient {
             .iter()
             .map(|path| path.as_os_str().to_os_string())
             .collect();
-        self.run_os(["install"], &options, &names)?;
+        self.run_os(["install"], &options, &names, origin)?;
         Ok(())
     }
 
@@ -144,7 +172,7 @@ impl XpmClient {
         if needed {
             options.push("--needed");
         }
-        self.run(["install"], &options, names)?;
+        self.run(["install"], &options, names, None)?;
         Ok(())
     }
 
@@ -152,12 +180,19 @@ impl XpmClient {
         if paths.is_empty() {
             return Ok(());
         }
-        let names: Vec<OsString> = paths
-            .iter()
-            .map(|path| path.as_os_str().to_os_string())
-            .collect();
-        self.run_os(["install"], &["--as-explicit"], &names)?;
-        Ok(())
+        self.run_os(["install"], &["--as-explicit"], &paths_to_os(paths), None)
+    }
+
+    /// Install local package files as explicit and record `origin`.
+    pub fn install_files_explicit_with_origin(
+        &self,
+        paths: &[PathBuf],
+        origin: Option<&str>,
+    ) -> Result<(), XpmError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.run_os(["install"], &["--as-explicit"], &paths_to_os(paths), origin)
     }
 
     /// Remove filesystem trees (for example chroot roots) with `rm -rf`.
@@ -184,7 +219,7 @@ impl XpmClient {
         if nosave {
             options.push("--nosave");
         }
-        self.run(["remove"], &options, names)?;
+        self.run(["remove"], &options, names, None)?;
         Ok(())
     }
 
@@ -193,9 +228,10 @@ impl XpmClient {
         command: impl IntoIterator<Item = &'static str>,
         options: &[&str],
         names: &[String],
+        origin: Option<&str>,
     ) -> Result<(), XpmError> {
         let names: Vec<OsString> = names.iter().map(OsString::from).collect();
-        self.run_os(command, options, &names)
+        self.run_os(command, options, &names, origin)
     }
 
     fn run_os(
@@ -203,14 +239,23 @@ impl XpmClient {
         command: impl IntoIterator<Item = &'static str>,
         options: &[&str],
         names: &[OsString],
+        origin: Option<&str>,
     ) -> Result<(), XpmError> {
         let own_root = is_effective_root();
         let mut args: Vec<OsString> = Vec::new();
         if self.no_confirm {
             args.push("--no-confirm".into());
         }
+        if let Some(root) = &self.root {
+            args.push("--root".into());
+            args.push(root.as_os_str().to_os_string());
+        }
         args.extend(command.into_iter().map(OsString::from));
         args.extend(options.iter().map(OsString::from));
+        if let Some(origin) = origin {
+            args.push("--origin".into());
+            args.push(origin.into());
+        }
         if !names.is_empty() {
             args.push("--".into());
             args.extend(names.iter().cloned());
@@ -253,6 +298,13 @@ impl XpmClient {
             })
         }
     }
+}
+
+fn paths_to_os(paths: &[PathBuf]) -> Vec<OsString> {
+    paths
+        .iter()
+        .map(|path| path.as_os_str().to_os_string())
+        .collect()
 }
 
 fn remove_paths_command(
@@ -387,6 +439,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_explicit_file_list_does_not_run_xpm() {
+        let runner = Arc::new(RecordingRunner::default());
+        let client = XpmClient::new(runner.clone(), "xpm", None, true);
+        client.install_files_explicit(&[]).unwrap();
+        client
+            .install_files_explicit_with_origin(&[], Some("aur"))
+            .unwrap();
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn installs_files_as_explicit() {
         let runner = Arc::new(RecordingRunner::default());
         let client = XpmClient::new(runner.clone(), "xpm", None, true);
@@ -405,6 +468,45 @@ mod tests {
                 "--",
                 "/tmp/demo.pkg.tar.zst"
             ]
+        );
+    }
+
+    #[test]
+    fn installs_files_with_aur_origin() {
+        let runner = Arc::new(RecordingRunner::default());
+        let client = XpmClient::new(runner.clone(), "xpm", None, true);
+        client
+            .install_files_with_origin(
+                &[Path::new("/tmp/demo.pkg.tar.zst").to_path_buf()],
+                true,
+                Some("aur"),
+            )
+            .unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(
+            args_of(&calls[0]),
+            vec![
+                "--no-confirm",
+                "install",
+                "--as-deps",
+                "--origin",
+                "aur",
+                "--",
+                "/tmp/demo.pkg.tar.zst"
+            ]
+        );
+    }
+
+    #[test]
+    fn passes_configured_root_to_xpm() {
+        let runner = Arc::new(RecordingRunner::default());
+        let client = XpmClient::new(runner.clone(), "xpm", None, true)
+            .with_root(Some(PathBuf::from("/mnt/target")));
+        client.sync().unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(
+            args_of(&calls[0]),
+            vec!["--no-confirm", "--root", "/mnt/target", "sync"]
         );
     }
 

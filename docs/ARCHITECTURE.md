@@ -115,6 +115,22 @@ verify and install into one line. Package downloads are delegated to xpm.
 - Non-zero exits from xpm/makepkg/git become errors; stdout parsing is limited
   to stable formats.
 
+## Provenance, Kavrion and locking
+
+- `InstallBase` snapshots `PKGBUILD`/`.SRCINFO` into `$cache/pkgbuilds/<base>/`
+  with a `provenance.json`, hashes them, records source pins/checksums from
+  `.SRCINFO` and the SHA-256 of every built artifact, then writes the record to
+  the state sidecar and passes `--origin aur` to `xpm install` so xpm's native
+  local DB also records AUR provenance.
+- `xpm-aur-system::kavrion` mirrors xpm's opt-in detection and reads the
+  installed policy (`[kernel]` provider/provides/conflicts and block rules).
+  `SystemCatalog` filters blocked Arch kernel candidates and prefers the
+  configured provider for `linux` dependencies. `xpm-aur kavrion [--json]`
+  exposes the active profile and provider.
+- Mutating CLI commands take a non-blocking per-user operation lock
+  (`state.operation.lock`); xpm keeps its own exclusive `flock` transaction
+  lock across processes.
+
 ## Testing
 
 - Core tests use fake catalogs and cover versions, dependencies, providers,
