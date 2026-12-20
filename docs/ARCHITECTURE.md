@@ -81,6 +81,14 @@ handles the AUR/build plan and passes the checkout to `xpm build`. A base is
 ready only after every base in its `depends_on` list is built and installed.
 Builds may overlap; xpm installs and sidecar updates are serialized.
 
+`jobs` (CLI `--jobs`/`-j` or `[build] jobs`) limits how many AUR bases build
+concurrently; it does not set each build's internal parallelism. Every
+clean-chroot `xpm build` chooses its own compiler jobs from host RAM: `1` below
+10 GiB `MemTotal`, `min(CPUs, 4)` below 16 GiB and `min(CPUs, 8)` otherwise,
+unless `XPM_BUILD_JOBS` is set to a positive integer. The chosen value is
+exported inside the build as `MAKEFLAGS=-j<jobs>`, `CARGO_BUILD_JOBS` and
+`CMAKE_BUILD_PARALLEL_LEVEL`.
+
 ## Databases
 
 - Installed packages: xpm's local DB (`/var/lib/xpm/local`) is the native

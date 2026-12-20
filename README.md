@@ -1,6 +1,6 @@
 # xpm-aur
 
-A Rust AUR helper for X Linux. It queries the AUR, resolves dependencies,
+A Rust AUR helper for X (Kavrion). It queries the AUR, resolves dependencies,
 builds source packages with `makepkg`, and performs every package transaction
 through **xpm** instead of pacman.
 
@@ -67,14 +67,18 @@ From the X repository:
 xpm install xpm-aur
 ```
 
-Runtime requirements: `xpm >= 0.1.0-30`, `git`,
-`base-devel`, `arch-install-scripts` (for `arch-chroot`), and a normal user for
-building. xpm-aur invokes the configured sudo command for xpm transactions and
-for `xpm build` when it needs a chroot.
+Runtime requirements: current `xpm` (with clean-chroot `xpm build` support and
+JSON build output), `git`, `base-devel`, `arch-install-scripts` (for
+`arch-chroot`), and a normal user for building. xpm-aur invokes the configured
+sudo command (`[commands] sudo`) for xpm transactions and for `xpm build`
+chroot setup when the caller is not root; an empty sudo setting disables sudo,
+and non-root mutating commands are rejected (except `--print`).
 
-Run xpm-aur as a normal user. The X installer is the only supported root path:
-it builds inside a chroot. If chroot builds are disabled (`--no-chroot`), root
-execution is rejected instead of failing later in makepkg.
+Run xpm-aur as a normal user. AUR builds run through `xpm build --chroot` in
+clean chroots prepared with `xpm bootstrap` and entered with `arch-chroot`.
+Root execution of builds is allowed only with chroot builds enabled; when
+chroot builds are disabled (`--no-chroot` or `chroot = false`), root execution
+is rejected instead of failing later in makepkg.
 
 ## Usage
 
@@ -120,10 +124,11 @@ xpm-aur -Sc
    metadata from xpm's sync DB. Pacman's databases are read only with
    `--compat-pacman-db` or `[database] compat_pacman = true`.
 3. Official packages are installed by xpm as one batch.
-4. AUR package bases are cloned/updated and built with `xpm build`. Independent
-   bases build concurrently (default: up to 2, or `--jobs`); dependency levels
-   still build only after their prerequisites. Each finished base is installed
-   with `xpm install` serially, so package transactions never overlap.
+4. AUR package bases are cloned/updated and built with `xpm build` in clean
+   chroots. Independent bases build concurrently (default: up to 2, or
+   `--jobs`); dependency levels still build only after their prerequisites.
+   Each finished base is installed with `xpm install` serially, so package
+   transactions never overlap.
 5. `xpm-aur` records the AUR base, commit, version, split outputs, source
    pins/hashes, built artifact hashes and curated PKGBUILD snapshot in
    `$XDG_STATE_HOME/xpm-aur/state.json`; xpm's local DB receives `origin=aur`.
@@ -170,7 +175,7 @@ chroot_refresh = false # force refreshing the shared base-devel template
 chroot_ttl = 7         # days before the template is refreshed (0 = always)
 chroot_nodeps = true   # xpm installs deps inside the chroot; makepkg --nodeps
 extra_args = []
-jobs = 2               # parallel AUR bases; 0 = auto
+jobs = 2               # parallel AUR bases; 0 = auto (per-build jobs below)
 
 [database]
 compat_pacman = false  # also read pacman's local/sync DBs (explicit)
@@ -188,14 +193,24 @@ state = "~/.local/state/xpm-aur/state.json"
 Command-line flags override the file; `XPM_AUR_CONFIG`, `XPM_AUR_STATE` and
 `XPM_AUR_CACHE` are also honoured.
 
+`jobs` (or `--jobs`/`-j`) controls how many AUR package bases build
+concurrently; `0` uses the automatic default. Each clean-chroot `xpm build`
+chooses its own internal build jobs from host RAM: `1` below 10 GiB,
+`min(CPUs, 4)` below 16 GiB and `min(CPUs, 8)` otherwise. A positive integer
+`XPM_BUILD_JOBS` overrides that per-build heuristic. The selected value is
+exported to the build as `MAKEFLAGS=-j<jobs>`, `CARGO_BUILD_JOBS` and
+`CMAKE_BUILD_PARALLEL_LEVEL`.
+
 ## Safety
 
 - AUR PKGBUILDs are untrusted executable bash. Review them before building.
   Builds run in a clean chroot by default (`xpm bootstrap` plus `arch-chroot`),
   but the chroot is not a security sandbox against hostile build scripts.
 - `xpm-aur` never runs `makepkg` directly and never calls `pacman` to install.
-  The only root build path is the X installer, which deliberately uses a clean
-  chroot.
+  AUR builds go through `xpm build` in clean chroots; root execution of builds
+  is rejected when chroot builds are disabled (`--no-chroot` or
+  `chroot = false`), and non-root runs use the configured sudo command for xpm
+  transactions and chroot setup.
 - `xpm-aur` does not sign or publish built packages. Use the `xpkg`/`xpm`
   signed repository workflow to publish built artifacts.
 - Normal users need root or a configured `sudo` command for xpm transactions;
