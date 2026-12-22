@@ -15,7 +15,9 @@ use xpm_aur_app::{App, AppPaths, InstallOptions, RemoveOptions};
 use xpm_aur_aur::{AurGit, AurPackage, AurRpc, SearchBy};
 use xpm_aur_build::{BuildConfig, XpmBuilder};
 use xpm_aur_core::process::CommandRunner;
-use xpm_aur_system::{PacmanDatabase, StateStore, SystemCatalog, SystemRunner, XpmClient};
+use xpm_aur_system::{
+    KavrionIntegration, PacmanDatabase, StateStore, SystemCatalog, SystemRunner, XpmClient,
+};
 
 use crate::config::{Config, expand_path};
 
@@ -99,6 +101,10 @@ struct Cli {
     #[arg(long, global = true)]
     state: Option<PathBuf>,
 
+    /// Host root used for xpm's database and Kavrion policy files.
+    #[arg(long, global = true, value_name = "PATH")]
+    root: Option<PathBuf>,
+
     /// Also read pacman's local/sync DBs (explicit compatibility mode).
     #[arg(long, global = true)]
     compat_pacman_db: bool,
@@ -154,6 +160,12 @@ enum Command {
         #[arg(long, default_value_t = 14)]
         keep_days: u64,
     },
+    /// Show Kavrion integration status (profile, provider, blocked kernels).
+    Kavrion {
+        /// Emit a single JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -180,15 +192,22 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 
     let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
     let compat_pacman_db = cli.compat_pacman_db || config.compat_pacman_db;
-    let database = PacmanDatabase::with_compat(Path::new("/"), compat_pacman_db);
+    let root = cli
+        .root
+        .clone()
+        .or_else(|| config.root.clone())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let database = PacmanDatabase::with_compat(&root, compat_pacman_db);
     let rpc = AurRpc::new(config.rpc_url.clone());
-    let catalog = SystemCatalog::new(database, rpc);
+    let kavrion = KavrionIntegration::load(&root)?;
+    let catalog = SystemCatalog::new(database, rpc).with_kavrion(kavrion);
     let xpm = XpmClient::new(
         runner.clone(),
         config.xpm.clone(),
         config.sudo.clone(),
         cli.no_confirm,
-    );
+    )
+    .with_root((root != Path::new("/")).then(|| root.clone()));
     let git = AurGit::new(config.git_url.clone(), runner.clone());
 
     let run_checks = config.run_checks && !cli.nocheck;
@@ -199,11 +218,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     build_config.run_checks = run_checks;
     build_config.chroot = use_chroot;
     build_config.chroot_dir = Some(paths.chroot_root.clone());
+    build_config.chroot_refresh = config.chroot_refresh;
+    build_config.chroot_ttl_days = config.chroot_ttl;
     build_config.sudo = config.sudo.clone();
-    build_config.nodeps = true;
+    build_config.nodeps = config.chroot_nodeps;
     build_config.extra_args = config.extra_args.clone();
     let builder = XpmBuilder::new(runner, build_config);
     let state = StateStore::at(state_path);
+
+    let mutating = matches!(
+        &cli.command,
+        Command::Install { .. }
+            | Command::Remove { .. }
+            | Command::Upgrade
+            | Command::Adopt
+            | Command::Clean { .. }
+    );
+    let _operation_lock = if mutating {
+        Some(state.operation_lock()?)
+    } else {
+        None
+    };
+    if mutating && !is_effective_root() && !xpm.has_sudo() && !cli.print {
+        anyhow::bail!(
+            "xpm-aur transactions need root or a configured sudo command ([commands] sudo)"
+        );
+    }
 
     let app = App::new(catalog, xpm, git, builder, state, paths, cli.no_confirm);
 
@@ -402,6 +442,35 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let removed = app.clean(all, keep_days)?;
             println!("Removed {removed} cache entr(y/ies).");
         }
+        Command::Kavrion { json } => match app.kavrion() {
+            Some(kavrion) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&kavrion.to_json())?);
+                } else {
+                    println!("Kavrion mode: enabled ({})", kavrion.profile);
+                    println!("Policy: {}", kavrion.policy_path.display());
+                    println!("Kernel provider: {}", kavrion.provider);
+                    println!("Provides: {}", kavrion.provides.join(", "));
+                    let blocked: Vec<String> = kavrion
+                        .conflicts
+                        .iter()
+                        .filter(|name| kavrion.blocks(name))
+                        .cloned()
+                        .collect();
+                    println!("Blocked kernels: {}", blocked.join(", "));
+                }
+            }
+            None => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({"enabled": false}))?
+                    );
+                } else {
+                    println!("Kavrion mode: disabled (not opted in)");
+                }
+            }
+        },
     }
     Ok(())
 }

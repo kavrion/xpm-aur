@@ -35,6 +35,10 @@ pub struct Candidate {
     /// AUR popularity, used only to break ties between providers.
     pub popularity: u64,
     pub out_of_date: bool,
+    /// Provenance recorded in xpm's local database (`aur`, `local`, repo
+    /// name, ...). `None` for pacman-only or synthetic candidates.
+    #[serde(default)]
+    pub origin: Option<String>,
 }
 
 impl Candidate {
@@ -46,6 +50,7 @@ impl Candidate {
             votes: 0,
             popularity: 0,
             out_of_date: false,
+            origin: None,
         }
     }
 

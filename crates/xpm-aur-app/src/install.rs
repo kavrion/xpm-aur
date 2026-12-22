@@ -1,7 +1,9 @@
 //! Install use case.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
 use xpm_aur_core::plan::{AurBuild, InstallPlan};
 use xpm_aur_core::resolver::{ResolveOptions, Resolver};
 
@@ -176,6 +178,15 @@ impl App {
         let commit = self.git.checkout(&build.base, &checkout)?;
 
         let srcinfo = self.git.read_srcinfo(&checkout)?;
+        if srcinfo.pkgbase != build.base {
+            return Err(AppError::InvalidPkgbuild {
+                base: build.base.clone(),
+                reason: format!(
+                    "pkgbase mismatch: plan expects {} but .SRCINFO has {}",
+                    build.base, srcinfo.pkgbase
+                ),
+            });
+        }
         for package in &build.packages {
             if !srcinfo.contains(&package.name) {
                 return Err(AppError::MissingArtifact {
@@ -184,11 +195,92 @@ impl App {
             }
         }
 
+        let pkgbuild_path = checkout.join("PKGBUILD");
+        let srcinfo_path = checkout.join(".SRCINFO");
+        let pkgbuild_bytes = std::fs::read(&pkgbuild_path).map_err(|source| AppError::Io {
+            path: pkgbuild_path.display().to_string(),
+            source,
+        })?;
+        let srcinfo_bytes = std::fs::read(&srcinfo_path).map_err(|source| AppError::Io {
+            path: srcinfo_path.display().to_string(),
+            source,
+        })?;
+        let pkgbuild_sha256 = sha256_bytes(&pkgbuild_bytes);
+        let srcinfo_sha256 = sha256_bytes(&srcinfo_bytes);
+        let pkgbuild_dir = self.snapshot_pkgbuild(
+            &build.base,
+            &commit,
+            &pkgbuild_bytes,
+            &srcinfo_bytes,
+            &pkgbuild_sha256,
+            &srcinfo_sha256,
+        )?;
+        let version = srcinfo
+            .packages
+            .get(&build.packages[0].name)
+            .and_then(|package| package.version.as_ref())
+            .map(ToString::to_string)
+            .or_else(|| {
+                build
+                    .packages
+                    .first()
+                    .map(|package| package.version.to_string())
+            })
+            .unwrap_or_default();
+
         progress.print(&build.base, 1, 3, "building");
         let artifacts =
             self.builder
                 .build(&checkout, &build.base, preinstall, &build.build_deps)?;
-        Ok(BuiltBase { commit, artifacts })
+        let mut artifact_hashes = BTreeMap::new();
+        for package in &artifacts.packages {
+            let digest = sha256_file(&package.path)?;
+            artifact_hashes.insert(package.name.clone(), digest);
+        }
+        Ok(BuiltBase {
+            commit,
+            artifacts,
+            pkgbuild_sha256,
+            srcinfo_sha256,
+            sources: srcinfo.sources,
+            sha256sums: srcinfo.sha256sums,
+            sha512sums: srcinfo.sha512sums,
+            artifact_hashes,
+            pkgbuild_dir,
+            version,
+        })
+    }
+
+    pub(crate) fn snapshot_pkgbuild(
+        &self,
+        base: &str,
+        commit: &str,
+        pkgbuild: &[u8],
+        srcinfo: &[u8],
+        pkgbuild_sha256: &str,
+        srcinfo_sha256: &str,
+    ) -> AppResult<PathBuf> {
+        let dir = self.paths.cache_root.join("pkgbuilds").join(base);
+        std::fs::create_dir_all(&dir).map_err(|source| AppError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        write_atomic(&dir.join("PKGBUILD"), pkgbuild)?;
+        write_atomic(&dir.join(".SRCINFO"), srcinfo)?;
+        let provenance = serde_json::json!({
+            "base": base,
+            "commit": commit,
+            "pkgbuild_sha256": pkgbuild_sha256,
+            "srcinfo_sha256": srcinfo_sha256,
+        });
+        let mut text =
+            serde_json::to_string_pretty(&provenance).map_err(|source| AppError::Io {
+                path: dir.join("provenance.json").display().to_string(),
+                source: std::io::Error::other(source),
+            })?;
+        text.push('\n');
+        write_atomic(&dir.join("provenance.json"), text.as_bytes())?;
+        Ok(dir)
     }
 
     /// Install one finished base and update the sidecar. Always runs serially.
@@ -204,16 +296,20 @@ impl App {
         // Install split dependencies before explicit split packages so the
         // explicit package's dependency check can see them.
         progress.print(&build.base, 2, 3, "installing");
-        xpm.install_files(&dependency_files, true)?;
+        xpm.install_files_with_origin(&dependency_files, true, Some("aur"))?;
         // Promote packages that the user requested (or that were previously
         // installed as dependencies) to explicit in xpm's database.
-        xpm.install_files_explicit(&explicit_files)?;
+        xpm.install_files_explicit_with_origin(&explicit_files, Some("aur"))?;
 
-        let version = build
-            .packages
-            .first()
-            .map(|package| package.version.to_string())
-            .unwrap_or_default();
+        let version = if built.version.is_empty() {
+            build
+                .packages
+                .first()
+                .map(|package| package.version.to_string())
+                .unwrap_or_default()
+        } else {
+            built.version.clone()
+        };
         let packages: Vec<String> = build
             .packages
             .iter()
@@ -221,16 +317,22 @@ impl App {
             .collect();
         let explicit = build.packages.iter().any(|package| package.explicit);
         self.state.update(|state| {
-            state.packages.insert(
-                build.base.clone(),
-                xpm_aur_system::AurRecord::new(
-                    &build.base,
-                    version,
-                    &built.commit,
-                    packages,
-                    explicit,
-                ),
+            let mut record = xpm_aur_system::AurRecord::new(
+                &build.base,
+                version,
+                &built.commit,
+                packages,
+                explicit,
             );
+            record.origin = "aur".to_string();
+            record.pkgbuild_sha256 = Some(built.pkgbuild_sha256.clone());
+            record.srcinfo_sha256 = Some(built.srcinfo_sha256.clone());
+            record.sources = built.sources.clone();
+            record.sha256sums = built.sha256sums.clone();
+            record.sha512sums = built.sha512sums.clone();
+            record.artifacts = built.artifact_hashes.clone();
+            record.pkgbuild_dir = Some(built.pkgbuild_dir.display().to_string());
+            state.packages.insert(build.base.clone(), record);
         })?;
 
         progress.print(&build.base, 3, 3, "done");
@@ -314,5 +416,216 @@ impl App {
                 }
             }
         }
+    }
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha256_file(path: &Path) -> AppResult<String> {
+    let bytes = std::fs::read(path).map_err(|source| AppError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(sha256_bytes(&bytes))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, bytes).map_err(|source| AppError::Io {
+        path: temporary.display().to_string(),
+        source,
+    })?;
+    std::fs::rename(&temporary, path).map_err(|source| AppError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use xpm_aur_aur::{AurGit, AurRpc};
+    use xpm_aur_build::{BuildConfig, XpmBuilder};
+    use xpm_aur_core::plan::AurPackagePlan;
+    use xpm_aur_core::process::{CommandOutput, CommandRunner, CommandSpec, ProcessError};
+    use xpm_aur_core::version::Evr;
+    use xpm_aur_system::{PacmanDatabase, StateStore, SystemCatalog, XpmClient};
+
+    use crate::app::AppPaths;
+
+    struct FakeRunner {
+        calls: Mutex<Vec<CommandSpec>>,
+        checkout_dir: PathBuf,
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn run(&self, spec: &CommandSpec) -> Result<CommandOutput, ProcessError> {
+            self.calls.lock().unwrap().push(spec.clone());
+            let program = spec.program.to_string_lossy();
+            let args: Vec<String> = spec
+                .args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            if program == "git" && args.first().map(String::as_str) == Some("clone") {
+                let dir = PathBuf::from(args.last().unwrap());
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("PKGBUILD"), "pkgname=demo\npkgver=1.0\npkgrel=1\n")
+                    .unwrap();
+                std::fs::write(
+                    dir.join(".SRCINFO"),
+                    "pkgbase = demo\npkgver = 1.0\npkgrel = 1\nsource = https://example.com/demo-1.0.tar.gz\nsha256sums = deadbeef\n\npkgname = demo\n",
+                )
+                .unwrap();
+                return Ok(CommandOutput {
+                    success: true,
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if program == "git" && args.contains(&"rev-parse".to_string()) {
+                return Ok(CommandOutput {
+                    success: true,
+                    code: Some(0),
+                    stdout: "deadbeef\n".into(),
+                    stderr: String::new(),
+                });
+            }
+            if program == "xpm" && args.first().map(String::as_str) == Some("build") {
+                let json_index = args.iter().position(|arg| arg == "--json").unwrap();
+                let json_path = PathBuf::from(&args[json_index + 1]);
+                let pkgdest = json_path.parent().unwrap();
+                let artifact = pkgdest.join("demo-1.0-1-x86_64.pkg.tar.zst");
+                std::fs::write(&artifact, b"artifact-bytes").unwrap();
+                std::fs::write(
+                    &json_path,
+                    format!(
+                        "{{\"source_dir\":\"{}\",\"pkgbase\":\"demo\",\"packages\":[{{\"name\":\"demo\",\"path\":\"{}\"}}]}}",
+                        self.checkout_dir.display(),
+                        artifact.display()
+                    ),
+                )
+                .unwrap();
+                return Ok(CommandOutput {
+                    success: true,
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            Ok(CommandOutput {
+                success: true,
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn build_records_provenance_and_installs_with_aur_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(root.join("var/lib/xpm")).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let checkout = cache.join("build/demo");
+        let runner = Arc::new(FakeRunner {
+            calls: Mutex::new(Vec::new()),
+            checkout_dir: checkout.clone(),
+        });
+        let catalog = SystemCatalog::new(
+            PacmanDatabase::new(&root),
+            AurRpc::new(Some("http://127.0.0.1:1".into())),
+        );
+        let xpm = XpmClient::new(runner.clone(), "xpm", None, true);
+        let git = AurGit::new("https://invalid.invalid", runner.clone());
+        let builder = XpmBuilder::new(runner.clone(), BuildConfig::new(cache.join("packages")));
+        let paths = AppPaths {
+            build_root: cache.join("build"),
+            package_root: cache.join("packages"),
+            sources_root: cache.join("sources"),
+            cache_root: cache.clone(),
+            chroot_root: cache.join("chroot"),
+        };
+        let app = App::new(
+            catalog,
+            xpm,
+            git,
+            builder,
+            StateStore::at(cache.join("state.json")),
+            paths,
+            true,
+        );
+        let build = AurBuild {
+            base: "demo".into(),
+            packages: vec![AurPackagePlan {
+                name: "demo".into(),
+                version: Evr::parse("1.0-1").unwrap(),
+                explicit: true,
+            }],
+            depends_on: Vec::new(),
+            build_deps: Vec::new(),
+        };
+        let progress = crate::progress::PhaseProgress::new_build(["demo"]);
+        let built = app.build_base(&build, &[], &progress).unwrap();
+        assert_eq!(built.commit, "deadbeef");
+        assert_eq!(built.version, "1.0-1");
+        assert_eq!(built.sources, vec!["https://example.com/demo-1.0.tar.gz"]);
+        assert_eq!(built.sha256sums, vec!["deadbeef"]);
+        assert_eq!(
+            built.artifact_hashes.get("demo").map(String::as_str),
+            Some(sha256_bytes(b"artifact-bytes").as_str())
+        );
+        assert!(built.pkgbuild_dir.join("PKGBUILD").is_file());
+        assert!(built.pkgbuild_dir.join(".SRCINFO").is_file());
+        assert!(built.pkgbuild_dir.join("provenance.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(built.pkgbuild_dir.join("PKGBUILD")).unwrap(),
+            "pkgname=demo\npkgver=1.0\npkgrel=1\n"
+        );
+
+        app.install_base(&app.xpm.with_no_confirm(true), &build, &built, &progress)
+            .unwrap();
+        let state = app.state().load().unwrap();
+        let record = &state.packages["demo"];
+        assert_eq!(record.origin, "aur");
+        assert_eq!(record.base, "demo");
+        assert_eq!(record.commit, "deadbeef");
+        assert_eq!(record.version, "1.0-1");
+        assert!(record.pkgbuild_sha256.is_some());
+        assert!(record.srcinfo_sha256.is_some());
+        assert_eq!(record.sources, built.sources);
+        assert_eq!(record.sha256sums, built.sha256sums);
+        assert!(record.artifacts.contains_key("demo"));
+        assert_eq!(
+            record.pkgbuild_dir.as_deref(),
+            Some(built.pkgbuild_dir.display().to_string().as_str())
+        );
+
+        let calls = runner.calls.lock().unwrap();
+        let install = calls
+            .iter()
+            .find(|spec| {
+                spec.program == "xpm"
+                    && spec.args.first().and_then(|arg| arg.to_str()) == Some("--no-confirm")
+                    && spec.args.iter().any(|arg| arg == "install")
+            })
+            .expect("xpm install call");
+        let args: Vec<String> = install
+            .args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let origin_index = args.iter().position(|arg| arg == "--origin").unwrap();
+        assert_eq!(args[origin_index + 1], "aur");
     }
 }

@@ -18,6 +18,7 @@ forms before clap parses them.
 | `-Sc` / `-Scc` | `clean` / `clean --all` | cache; `--all` also removes the chroot base |
 | `-G` / `-Gp` | `getpkgbuild` / `getpkgbuild --print` | clone/update AUR PKGBUILD |
 | `-V` | `--version` | |
+| `kavrion [--json]` | `kavrion` | Show Kavrion profile/provider/blocked kernels |
 
 Supported long options: `--noconfirm`, `--needed`, `--asdeps`, `--devel`, `--nocheck`,
 `--aur`, `--repo`, `--rebuild`, `--print`, `--remove-conflicts`, `--config`,
